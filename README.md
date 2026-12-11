@@ -90,6 +90,30 @@ let stats = trainer.train_step(&mut net, &input_batches, &targets)?;
 println!("loss {} accuracy {}", stats.loss, stats.accuracy);
 ```
 
+Sequence prediction (a loss at every step, state carried between windows,
+checkpoint and resume):
+
+```rust,ignore
+use kdmd_snn::{ReadoutMode, TrainConfig, Trainer};
+
+let cfg = TrainConfig {
+    readout_mode: ReadoutMode::PerStep, // logits_t = R·s_t + b
+    carry_state: true,                  // truncated BPTT over a stream
+    ..TrainConfig::default()
+};
+let mut trainer = Trainer::new(&net, n_classes, cfg)?;
+net.reset_state();
+for (inputs, targets) in windows {
+    // targets[t][b]: the class sample b should predict at step t
+    let stats = trainer.train_step_seq(&mut net, &inputs, &targets)?;
+}
+trainer.save_checkpoint(&net, "run.ckpt".as_ref())?;
+// Later: rebuild the same network and trainer, then
+trainer.load_checkpoint(&mut net, "run.ckpt".as_ref())?;
+```
+
+Resuming continues the run bit for bit. `carry_state` is single-threaded.
+
 Identification (fit A from data, validated):
 
 ```rust,ignore

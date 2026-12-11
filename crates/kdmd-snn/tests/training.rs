@@ -696,7 +696,7 @@ fn trained_readouts_learn_and_engage() {
                 let norm: f64 = (0..u.nrows()).map(|j| u[(j, 0)].abs()).sum();
                 assert!(norm > 1e-3, "attention query never left zero ({norm:.2e})");
             }
-            ReadoutMode::Count => unreachable!(),
+            ReadoutMode::Count | ReadoutMode::PerStep => unreachable!(),
         }
     }
 }

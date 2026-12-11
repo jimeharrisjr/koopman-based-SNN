@@ -98,6 +98,11 @@ impl Network {
         &self.states[l]
     }
 
+    /// Mutable layer state (checkpoint restore; setting an initial state).
+    pub fn state_mut(&mut self, l: usize) -> &mut LayerState {
+        &mut self.states[l]
+    }
+
     pub fn batch(&self) -> usize {
         self.batch
     }

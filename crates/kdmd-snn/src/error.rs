@@ -22,6 +22,11 @@ pub enum SnnError {
     #[error("dataset error: {0}")]
     Dataset(String),
 
+    /// A training checkpoint could not be written, read, or does not match
+    /// the network and trainer it is being loaded into.
+    #[error("checkpoint error: {0}")]
+    Checkpoint(String),
+
     /// An error propagated from the koopman-dmd identification layer.
     #[error(transparent)]
     Dmd(#[from] koopman_dmd::DmdError),

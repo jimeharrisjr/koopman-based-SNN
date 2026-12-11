@@ -35,6 +35,19 @@ impl Adam {
         }
     }
 
+    /// Moments and step count, for checkpointing.
+    pub(crate) fn parts(&self) -> (&Mat<f64>, &Mat<f64>, u64) {
+        (&self.m, &self.v, self.t)
+    }
+
+    /// Restore moments and step count from a checkpoint (shapes checked by
+    /// the caller).
+    pub(crate) fn restore(&mut self, m: Mat<f64>, v: Mat<f64>, t: u64) {
+        self.m = m;
+        self.v = v;
+        self.t = t;
+    }
+
     /// In-place parameter update.
     pub fn update(&mut self, param: &mut Mat<f64>, grad: &Mat<f64>, cfg: &OptimConfig) {
         debug_assert_eq!(param.nrows(), grad.nrows());

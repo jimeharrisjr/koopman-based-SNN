@@ -27,8 +27,18 @@
 //! is piecewise-constant in the spikes, so finite differences can only
 //! validate the smooth (readout) part — the surrogate path is validated
 //! end-to-end by learning curves instead.
+//!
+//! Two additions for sequence models: [`ReadoutMode::PerStep`] puts a
+//! softmax cross-entropy loss on `R·s_t + b` at every step
+//! ([`Trainer::train_step_seq`]), and [`TrainConfig::carry_state`] keeps the
+//! network state across calls so successive windows form one stream
+//! (truncated BPTT). [`Trainer::save_checkpoint`] and
+//! [`Trainer::load_checkpoint`] store and restore a run exactly.
 
+mod checkpoint;
 pub mod optim;
+#[cfg(test)]
+mod seq_tests;
 pub mod surrogate;
 
 use faer::Mat;
@@ -82,6 +92,15 @@ pub struct TrainConfig {
     /// the batch-mean L2 norm of λ_t = ∂L/∂x_t. Single-threaded path only
     /// (the chunked path leaves it `None`); costs one norm per layer-step.
     pub record_grad_norms: bool,
+    /// Carry the network state from one call to the next instead of
+    /// zeroing it at the start of every forward pass: truncated BPTT over a
+    /// continuous stream. Each window starts from the state (and, for
+    /// recurrent layers, the previous-step spikes) the last window left;
+    /// the gradient stops at the window boundary. Call
+    /// [`Network::reset_state`] yourself at the start of a stream.
+    /// Single-threaded only: the data-parallel path gives every thread a
+    /// freshly zeroed network copy, so `threads > 1` is rejected.
+    pub carry_state: bool,
 }
 
 /// Learnable-τ clamp bounds (ms) — see [`TrainConfig::learn_tau`].
@@ -106,6 +125,23 @@ pub enum ReadoutMode {
     /// `a = softmax_t(z)` per sample, `c = Σ_t a_t·s_t`; the query `u` is
     /// zero-initialized (uniform attention = Count) and trained jointly.
     SpikeAttention,
+    /// A loss at every time step: `logits_t = R·s_t + b`, one target per
+    /// step and sample, softmax cross-entropy averaged over steps and
+    /// samples. For sequence prediction (next-symbol models). Trained with
+    /// [`Trainer::train_step_seq`]; the whole-sequence entry points
+    /// ([`Trainer::train_step`], [`Trainer::logits`], [`Trainer::predict`])
+    /// reject this mode. Usually combined with
+    /// [`TrainConfig::carry_state`].
+    PerStep,
+}
+
+/// Targets of one forward+backward pass.
+#[derive(Clone, Copy)]
+enum Targets<'a> {
+    /// One class per sample (`batch` entries).
+    Sequence(&'a [usize]),
+    /// One class per step and sample (`targets[t][b]`).
+    PerStep(&'a [Vec<usize>]),
 }
 
 impl Default for TrainConfig {
@@ -125,6 +161,7 @@ impl Default for TrainConfig {
             learn_tau: false,
             readout_mode: ReadoutMode::Count,
             record_grad_norms: false,
+            carry_state: false,
         }
     }
 }
@@ -138,6 +175,8 @@ struct BatchGrads {
     rec: Vec<Option<Mat<f64>>>,
     skip: Vec<Option<Mat<f64>>>,
     r: Mat<f64>,
+    /// Readout-bias gradient (`n_classes × 1`), PerStep mode only.
+    bias: Option<Mat<f64>>,
     /// Per-layer propagator-entry gradients for learnable τ (`5 × n`, rows
     /// ordered `[α, β, γ, δ, b₂]` to match `lif_entry_grads`); `None` for
     /// layers without τ metadata or when `learn_tau` is off. The chain rule
@@ -189,6 +228,7 @@ impl BatchGrads {
         for (a, b) in [
             (self.prof.as_mut(), other.prof.as_ref()),
             (self.attn_u.as_mut(), other.attn_u.as_ref()),
+            (self.bias.as_mut(), other.bias.as_ref()),
         ] {
             if let (Some(a), Some(b)) = (a, b) {
                 for c in 0..a.ncols() {
@@ -228,6 +268,9 @@ pub struct Trainer {
     /// Optimizer state for skip weights, per layer (None = no skip).
     opt_skip: Vec<Option<Adam>>,
     opt_r: Adam,
+    /// Readout bias `n_classes × 1` (PerStep mode; init 0).
+    r_bias: Option<Mat<f64>>,
+    opt_bias: Option<Adam>,
     /// Learnable-τ parameters in log-space, per layer (`2 × n`: row 0 =
     /// ln τ_m, row 1 = ln τ_s); `None` for layers without τ metadata.
     tau_rho: Vec<Option<Mat<f64>>>,
@@ -326,12 +369,24 @@ impl Trainer {
         };
         let (attn_u, opt_attn) = match cfg.readout_mode {
             // Zero query: uniform attention = the count readout at step 0.
-            ReadoutMode::SpikeAttention => {
-                (Some(Mat::zeros(n_out, 1)), Some(Adam::new(n_out, 1)))
-            }
+            ReadoutMode::SpikeAttention => (Some(Mat::zeros(n_out, 1)), Some(Adam::new(n_out, 1))),
             _ => (None, None),
         };
         let opt_r = Adam::new(n_classes, n_out);
+        let (r_bias, opt_bias) = match cfg.readout_mode {
+            ReadoutMode::PerStep => (
+                Some(Mat::zeros(n_classes, 1)),
+                Some(Adam::new(n_classes, 1)),
+            ),
+            _ => (None, None),
+        };
+        if cfg.carry_state && cfg.threads > 1 {
+            return Err(SnnError::InvalidParameter(
+                "carry_state needs threads = 1: the data-parallel path starts every \
+                 thread from a zeroed network copy"
+                    .into(),
+            ));
+        }
         Ok(Self {
             cfg,
             r,
@@ -339,6 +394,8 @@ impl Trainer {
             opt_rec,
             opt_skip,
             opt_r,
+            r_bias,
+            opt_bias,
             tau_rho,
             opt_tau,
             w_prof,
@@ -406,6 +463,50 @@ impl Trainer {
         &self.r
     }
 
+    /// The readout bias (`n_classes × 1`), in [`ReadoutMode::PerStep`].
+    pub fn readout_bias(&self) -> Option<&Mat<f64>> {
+        self.r_bias.as_ref()
+    }
+
+    /// Logits of one step in PerStep mode: `R·s_t + b` (`n_classes × batch`).
+    fn step_logits(&self, s_top: faer::MatRef<'_, f64>) -> Mat<f64> {
+        let (classes, n_out) = (self.r.nrows(), self.r.ncols());
+        let bias = self
+            .r_bias
+            .as_ref()
+            .expect("bias allocated in PerStep mode");
+        let mut logits = Mat::<f64>::zeros(classes, s_top.ncols());
+        for b in 0..s_top.ncols() {
+            for i in 0..classes {
+                logits[(i, b)] = bias[(i, 0)];
+            }
+            for j in 0..n_out {
+                let s = s_top[(j, b)];
+                if s == 0.0 {
+                    continue;
+                }
+                for i in 0..classes {
+                    logits[(i, b)] += self.r[(i, j)] * s;
+                }
+            }
+        }
+        logits
+    }
+
+    fn require_mode(&self, per_step: bool, what: &str) -> Result<(), SnnError> {
+        if (self.cfg.readout_mode == ReadoutMode::PerStep) != per_step {
+            return Err(SnnError::InvalidParameter(format!(
+                "{what} {} ReadoutMode::PerStep",
+                if per_step {
+                    "requires"
+                } else {
+                    "is not available in"
+                }
+            )));
+        }
+        Ok(())
+    }
+
     /// Change the learning rate in place (for decay schedules). Optimizer
     /// moments are preserved.
     pub fn set_learning_rate(&mut self, new_lr: f64) {
@@ -447,7 +548,9 @@ impl Trainer {
         let batch = net.batch();
         let n_layers = net.n_layers();
         let want_tau = tau_tape && self.cfg.learn_tau;
-        net.reset_state();
+        if !self.cfg.carry_state {
+            net.reset_state();
+        }
         let mut v_pre_tape = Vec::with_capacity(inputs.len());
         let mut s_out_tape = Vec::with_capacity(inputs.len());
         let mut tau_tapes: Option<Vec<Vec<(Mat<f64>, Mat<f64>)>>> =
@@ -478,7 +581,10 @@ impl Trainer {
             if let Some(tapes) = tau_tapes.as_mut() {
                 let mut x_pre: Vec<Mat<f64>> = (0..n_layers)
                     .map(|l| {
-                        Mat::zeros(net.layer(l).n_neurons() * net.layer(l).n_state_vars(), batch)
+                        Mat::zeros(
+                            net.layer(l).n_neurons() * net.layer(l).n_state_vars(),
+                            batch,
+                        )
                     })
                     .collect();
                 let mut drive: Vec<Mat<f64>> = (0..n_layers)
@@ -527,6 +633,8 @@ impl Trainer {
                         z[(t, b)] = acc;
                     }
                 }
+                // Per-step logits are formed from the spike tape.
+                ReadoutMode::PerStep => {}
             }
             v_pre_tape.push(v_pre);
             s_out_tape.push(s_out);
@@ -578,7 +686,7 @@ impl Trainer {
                 Some(kappa) => (1.0 - kappa.powi(t_steps as i32)) / (1.0 - kappa),
             },
             ReadoutMode::StaticProfile { .. } => t_steps as f64,
-            ReadoutMode::SpikeAttention => 1.0,
+            ReadoutMode::SpikeAttention | ReadoutMode::PerStep => 1.0,
         }
     }
 
@@ -640,7 +748,7 @@ impl Trainer {
         &self,
         net: &mut Network,
         inputs: &[SpikeBatch],
-        targets: &[usize],
+        targets: Targets<'_>,
         loss_denom: usize,
     ) -> Result<BatchGrads, SnnError> {
         if inputs.is_empty() {
@@ -649,49 +757,105 @@ impl Trainer {
         let t_steps = inputs.len();
         let batch = net.batch();
         let n_layers = net.n_layers();
+        // Carried state: each recurrent layer's spikes from the step before
+        // this window drove its input at t = 0 (zero after a reset).
+        let prev0: Vec<Option<Mat<f64>>> = (0..n_layers)
+            .map(|l| {
+                (self.cfg.carry_state && net.layer(l).recurrent_weights().is_some())
+                    .then(|| net.layer(l).prev_spikes().clone())
+            })
+            .collect();
         let (v_pre_tape, s_out_tape, tau_tapes, attn, counts) = self.forward(net, inputs, true)?;
 
-        // logits = R · trace / norm (norm = T for the count readout, the
-        // leaky-trace mass otherwise).
         let norm = self.readout_norm(t_steps);
         let n_out = counts.nrows();
         let classes = self.r.nrows();
-        let mut logits = Mat::<f64>::zeros(classes, batch);
-        for b in 0..batch {
-            for i in 0..classes {
-                let mut acc = 0.0;
-                for j in 0..n_out {
-                    acc += self.r[(i, j)] * counts[(j, b)];
-                }
-                logits[(i, b)] = acc / norm;
-            }
-        }
-        let (loss_sum, dlogits, correct) = Self::loss_and_grad(&logits, targets, loss_denom)?;
-
-        // ∂L/∂R = dlogits · traceᵀ / norm.
         let mut grad_r = Mat::<f64>::zeros(classes, n_out);
-        for i in 0..classes {
-            for j in 0..n_out {
-                let mut acc = 0.0;
-                for b in 0..batch {
-                    acc += dlogits[(i, b)] * counts[(j, b)];
-                }
-                grad_r[(i, j)] = acc / norm;
-            }
-        }
-        // ∂L/∂s_top base: Rᵀ · dlogits / norm. Under the leaky readout the
-        // per-step contribution is scaled by κ^(T−1−t) in the backward loop
-        // (∂trace_T/∂s_t); with the count readout the scale is 1 every step.
+        // ∂L/∂s_top shared by every step (whole-sequence readouts) …
         let mut ds_top = Mat::<f64>::zeros(n_out, batch);
-        for j in 0..n_out {
-            for b in 0..batch {
-                let mut acc = 0.0;
-                for i in 0..classes {
-                    acc += self.r[(i, j)] * dlogits[(i, b)];
+        // … or one per step (PerStep).
+        let mut ds_step: Vec<Mat<f64>> = Vec::new();
+        let mut grad_bias: Option<Mat<f64>> = None;
+        let (loss_sum, correct) = match targets {
+            Targets::Sequence(targets) => {
+                // logits = R · trace / norm (norm = T for the count readout,
+                // the leaky-trace mass otherwise).
+                let mut logits = Mat::<f64>::zeros(classes, batch);
+                for b in 0..batch {
+                    for i in 0..classes {
+                        let mut acc = 0.0;
+                        for j in 0..n_out {
+                            acc += self.r[(i, j)] * counts[(j, b)];
+                        }
+                        logits[(i, b)] = acc / norm;
+                    }
                 }
-                ds_top[(j, b)] = acc / norm;
+                let (loss_sum, dlogits, correct) =
+                    Self::loss_and_grad(&logits, targets, loss_denom)?;
+                // ∂L/∂R = dlogits · traceᵀ / norm.
+                for i in 0..classes {
+                    for j in 0..n_out {
+                        let mut acc = 0.0;
+                        for b in 0..batch {
+                            acc += dlogits[(i, b)] * counts[(j, b)];
+                        }
+                        grad_r[(i, j)] = acc / norm;
+                    }
+                }
+                // ∂L/∂s_top base: Rᵀ · dlogits / norm. Under the leaky
+                // readout the per-step contribution is scaled by κ^(T−1−t)
+                // in the backward loop (∂trace_T/∂s_t); with the count
+                // readout the scale is 1 every step.
+                for j in 0..n_out {
+                    for b in 0..batch {
+                        let mut acc = 0.0;
+                        for i in 0..classes {
+                            acc += self.r[(i, j)] * dlogits[(i, b)];
+                        }
+                        ds_top[(j, b)] = acc / norm;
+                    }
+                }
+                (loss_sum, correct)
             }
-        }
+            Targets::PerStep(targets) => {
+                if targets.len() != t_steps {
+                    return Err(SnnError::DimensionMismatch(format!(
+                        "{} target steps for {t_steps} input steps",
+                        targets.len()
+                    )));
+                }
+                // The loss is the mean over steps and samples, so every
+                // step's gradient carries 1/(batch·T).
+                let denom = loss_denom * t_steps;
+                let mut gb = Mat::<f64>::zeros(classes, 1);
+                let (mut loss_sum, mut correct) = (0.0, 0usize);
+                for (t, step_targets) in targets.iter().enumerate() {
+                    let s_top = s_out_tape[t][n_layers - 1].as_mat();
+                    let logits = self.step_logits(s_top);
+                    let (l, dlogits, c) = Self::loss_and_grad(&logits, step_targets, denom)?;
+                    loss_sum += l;
+                    correct += c;
+                    let mut ds = Mat::<f64>::zeros(n_out, batch);
+                    for b in 0..batch {
+                        for i in 0..classes {
+                            gb[(i, 0)] += dlogits[(i, b)];
+                        }
+                        for j in 0..n_out {
+                            let s = s_top[(j, b)];
+                            let mut acc = 0.0;
+                            for i in 0..classes {
+                                acc += self.r[(i, j)] * dlogits[(i, b)];
+                                grad_r[(i, j)] += dlogits[(i, b)] * s;
+                            }
+                            ds[(j, b)] = acc;
+                        }
+                    }
+                    ds_step.push(ds);
+                }
+                grad_bias = Some(gb);
+                (loss_sum, correct)
+            }
+        };
         // Attention backward, softmax part: with ∂L/∂c = ds_top and
         // dLda_t = ds_top·s_t, the score gradient is the softmax Jacobian
         // dz_t = a_t·(dLda_t − Σ_k a_k·dLda_k), computed per sample before
@@ -832,6 +996,14 @@ impl Trainer {
                                 for j in 0..n {
                                     g_s[(j, b)] += a_tb * ds_top[(j, b)] + dz_tb * u[(j, 0)];
                                     gu[(j, 0)] += dz_tb * s_top[(j, b)];
+                                }
+                            }
+                        }
+                        ReadoutMode::PerStep => {
+                            let ds = &ds_step[t];
+                            for b in 0..batch {
+                                for j in 0..n {
+                                    g_s[(j, b)] += ds[(j, b)];
                                 }
                             }
                         }
@@ -989,6 +1161,20 @@ impl Trainer {
                             }
                         }
                     }
+                } else if let (Some(grad), Some(s_prev)) = (grad_rec[l].as_mut(), prev0[l].as_ref())
+                {
+                    // Carried state: the step before the window supplied
+                    // the recurrent input at t = 0.
+                    for b in 0..batch {
+                        for j in 0..n {
+                            if s_prev[(j, b)] == 0.0 {
+                                continue;
+                            }
+                            for i in 0..n {
+                                grad[(i, j)] += dldd[l][(i, b)];
+                            }
+                        }
+                    }
                 }
                 // λ ← Aᵀ·∂L/∂y (the exact linear-part Jacobian).
                 net.layer(l).operator().apply_transpose(
@@ -1020,6 +1206,7 @@ impl Trainer {
             rec: grad_rec,
             skip: grad_skip,
             r: grad_r,
+            bias: grad_bias,
             tau: grad_tau,
             prof: grad_prof,
             attn_u: grad_attn,
@@ -1040,6 +1227,7 @@ impl Trainer {
         inputs: &[SpikeBatch],
         targets: &[usize],
     ) -> Result<StepStats, SnnError> {
+        self.require_mode(false, "train_step")?;
         let batch = net.batch();
         if targets.len() != batch {
             return Err(SnnError::DimensionMismatch(format!(
@@ -1047,6 +1235,64 @@ impl Trainer {
                 targets.len()
             )));
         }
+        let grads = self.grads_and_update(net, inputs, Targets::Sequence(targets))?;
+        Ok(StepStats {
+            loss: grads.loss_sum / batch as f64,
+            accuracy: grads.correct as f64 / batch as f64,
+        })
+    }
+
+    /// One minibatch with a loss at every step ([`ReadoutMode::PerStep`]):
+    /// `targets[t][b]` is the class sample `b` should predict at step `t`.
+    /// The returned loss is the mean cross-entropy (nats) over steps and
+    /// samples, and the accuracy the fraction of steps predicted correctly.
+    /// With [`TrainConfig::carry_state`] successive calls are successive
+    /// windows of one stream per batch column.
+    pub fn train_step_seq(
+        &mut self,
+        net: &mut Network,
+        inputs: &[SpikeBatch],
+        targets: &[Vec<usize>],
+    ) -> Result<StepStats, SnnError> {
+        self.require_mode(true, "train_step_seq")?;
+        let batch = net.batch();
+        Self::check_step_targets(inputs, targets, batch)?;
+        let grads = self.grads_and_update(net, inputs, Targets::PerStep(targets))?;
+        let n = (batch * inputs.len()) as f64;
+        Ok(StepStats {
+            loss: grads.loss_sum / n,
+            accuracy: grads.correct as f64 / n,
+        })
+    }
+
+    fn check_step_targets(
+        inputs: &[SpikeBatch],
+        targets: &[Vec<usize>],
+        batch: usize,
+    ) -> Result<(), SnnError> {
+        if targets.len() != inputs.len() {
+            return Err(SnnError::DimensionMismatch(format!(
+                "{} target steps for {} input steps",
+                targets.len(),
+                inputs.len()
+            )));
+        }
+        if let Some(bad) = targets.iter().find(|t| t.len() != batch) {
+            return Err(SnnError::DimensionMismatch(format!(
+                "{} targets in a step for batch {batch}",
+                bad.len()
+            )));
+        }
+        Ok(())
+    }
+
+    fn grads_and_update(
+        &mut self,
+        net: &mut Network,
+        inputs: &[SpikeBatch],
+        targets: Targets<'_>,
+    ) -> Result<BatchGrads, SnnError> {
+        let batch = net.batch();
         let threads = self.cfg.threads.max(1).min(batch);
         let mut grads = if threads == 1 {
             self.forward_backward(net, inputs, targets, batch)?
@@ -1055,9 +1301,47 @@ impl Trainer {
         };
         self.last_grad_norms = grads.grad_norms.take();
         self.apply_update(net, &grads);
+        Ok(grads)
+    }
+
+    /// Per-step logits (`n_classes × batch` for each step) in
+    /// [`ReadoutMode::PerStep`] — forward pass only, single-threaded. With
+    /// [`TrainConfig::carry_state`] the network continues from its current
+    /// state and is left at the end of the window.
+    pub fn logits_seq(
+        &self,
+        net: &mut Network,
+        inputs: &[SpikeBatch],
+    ) -> Result<Vec<Mat<f64>>, SnnError> {
+        self.require_mode(true, "logits_seq")?;
+        let n_layers = net.n_layers();
+        let (_, s_out_tape, _, _, _) = self.forward(net, inputs, false)?;
+        Ok(s_out_tape
+            .iter()
+            .map(|s_out| self.step_logits(s_out[n_layers - 1].as_mat()))
+            .collect())
+    }
+
+    /// Mean per-step cross-entropy (nats) and accuracy of a window, forward
+    /// only ([`ReadoutMode::PerStep`]). Divide the loss by `ln 2` for bits.
+    pub fn loss_seq(
+        &self,
+        net: &mut Network,
+        inputs: &[SpikeBatch],
+        targets: &[Vec<usize>],
+    ) -> Result<StepStats, SnnError> {
+        Self::check_step_targets(inputs, targets, net.batch())?;
+        let logits = self.logits_seq(net, inputs)?;
+        let n = (net.batch() * inputs.len()).max(1);
+        let (mut loss, mut correct) = (0.0, 0usize);
+        for (l, t) in logits.iter().zip(targets) {
+            let (ls, _, c) = Self::loss_and_grad(l, t, n)?;
+            loss += ls;
+            correct += c;
+        }
         Ok(StepStats {
-            loss: grads.loss_sum / batch as f64,
-            accuracy: grads.correct as f64 / batch as f64,
+            loss: loss / n as f64,
+            accuracy: correct as f64 / n as f64,
         })
     }
 
@@ -1069,7 +1353,7 @@ impl Trainer {
         &self,
         net: &Network,
         inputs: &[SpikeBatch],
-        targets: &[usize],
+        targets: Targets<'_>,
         threads: usize,
     ) -> Result<BatchGrads, SnnError> {
         if inputs.is_empty() {
@@ -1101,13 +1385,27 @@ impl Trainer {
             })
             .collect::<Result<_, _>>()?;
 
+        // Per-step targets are sliced by column up front (one owned copy per
+        // chunk); whole-sequence targets are borrowed slices.
+        let chunk_step_targets: Vec<Vec<Vec<usize>>> = match targets {
+            Targets::Sequence(_) => Vec::new(),
+            Targets::PerStep(steps) => spans
+                .iter()
+                .map(|&(s, len)| steps.iter().map(|t| t[s..s + len].to_vec()).collect())
+                .collect(),
+        };
+        let chunk_step_targets = &chunk_step_targets;
+
         let results: Vec<Result<BatchGrads, SnnError>> = std::thread::scope(|scope| {
             let handles: Vec<_> = chunk_nets
                 .iter_mut()
                 .zip(&chunk_inputs)
-                .zip(&spans)
-                .map(|((cnet, cin), &(s, len))| {
-                    let ctargets = &targets[s..s + len];
+                .zip(spans.iter().enumerate())
+                .map(|((cnet, cin), (c, &(s, len)))| {
+                    let ctargets = match targets {
+                        Targets::Sequence(t) => Targets::Sequence(&t[s..s + len]),
+                        Targets::PerStep(_) => Targets::PerStep(&chunk_step_targets[c]),
+                    };
                     scope.spawn(move || self.forward_backward(cnet, cin, ctargets, batch))
                 })
                 .collect();
@@ -1221,6 +1519,14 @@ impl Trainer {
             let g = clip_mat(g, self.cfg.grad_clip);
             opt.update(u, &g, &self.cfg.optim);
         }
+        if let (Some(bias), Some(opt), Some(g)) = (
+            self.r_bias.as_mut(),
+            self.opt_bias.as_mut(),
+            grads.bias.as_ref(),
+        ) {
+            let g = clip_mat(g, self.cfg.grad_clip);
+            opt.update(bias, &g, &self.cfg.optim);
+        }
 
         // Learnable τ: chain the summed entry gradients through the analytic
         // ∂entry/∂τ, then through τ = exp(ρ) (log-space parameters), update ρ
@@ -1316,6 +1622,7 @@ impl Trainer {
     /// `cfg.threads > 1` the batch columns are evaluated in parallel chunks
     /// (forward only, so the result is exactly the serial one).
     pub fn logits(&self, net: &mut Network, inputs: &[SpikeBatch]) -> Result<Mat<f64>, SnnError> {
+        self.require_mode(false, "logits")?;
         let batch = net.batch();
         let threads = self.cfg.threads.max(1).min(batch);
         let counts = if threads == 1 || inputs.is_empty() {
@@ -1394,6 +1701,7 @@ impl Trainer {
         targets: &[usize],
         eps: f64,
     ) -> Result<f64, SnnError> {
+        self.require_mode(false, "check_readout_gradient")?;
         let (_, _, _, _, counts) = self.forward(net, inputs, false)?;
         let t_steps = inputs.len();
         let (classes, n_out) = (self.r.nrows(), self.r.ncols());

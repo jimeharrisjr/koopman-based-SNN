@@ -283,6 +283,15 @@ impl KoopmanLayer {
         self.w_rec.as_mut()
     }
 
+    /// The layer's own spikes at the previous step (`n × batch`).
+    pub(crate) fn prev_spikes(&self) -> &Mat<f64> {
+        &self.prev_spikes
+    }
+
+    pub(crate) fn prev_spikes_mut(&mut self) -> &mut Mat<f64> {
+        &mut self.prev_spikes
+    }
+
     /// Clear the episodic recurrent state (previous-step spikes). Called at
     /// the start of a trial via `Network::reset_state`.
     pub fn reset_recurrent(&mut self) {
