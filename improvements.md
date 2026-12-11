@@ -148,6 +148,13 @@ below remain closed/moot by standing decision.
   next-character SNN LM on a text8 subset in a new repo consuming
   `kdmd-snn`; kill criterion at a context-matched linear gate, PyTorch
   baselines, SOPs energy ledger from day one.
+- **Inference efficiency of `Network::step`** (`SNN-backlog.md` item 1,
+  added 2026-12-11; PROPOSED, not started). Stepping one recurrent LIF
+  layer directly, outside the crate, gave the same scores at about 4×
+  the speed on an M5 Max and 21–30% less energy on a Raspberry Pi 5;
+  f32 roughly halved Pi energy again. Two recommendations there: profile
+  and add a fast path for the common case, and an f32 inference-only
+  export. Measurements, justification and limits are in that file.
 
 **Post-roadmap rounds (2026-08-31, docs/29–32):** Round 12 priced the
 PSN-mode trade — the time-parallelizable class costs 2.5 pts (reset
